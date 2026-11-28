@@ -35,6 +35,7 @@ from dialect_detector.analyzer import (
     ArabicDialectAnalyzer,
     ChunkAnalysisRecord,
     clear_analysis_cache,
+    find_latest_working_model,
 )
 from dialect_detector.audio_pipeline import resolve_ffmpeg_binary
 from dialect_detector.taxonomy import DIALECT_PROFILES
@@ -436,6 +437,32 @@ def render_live_verdict_banner(
             unsafe_allow_html=True,
         )
 
+        # Prominent Speaker 1 / Speaker 2 quick strip right inside the Hero Verdict Banner when 2+ speakers are detected
+        spk_summary = agg.get("speakers_summary", [])
+        if len(spk_summary) >= 2 and not is_failed:
+            strip_cards = []
+            for idx_sp, sp in enumerate(spk_summary[:4]):
+                accent = "#38bdf8" if idx_sp % 2 == 0 else "#a78bfa"
+                sp_lbl = _esc(sp.get("speaker_label", f"Speaker {idx_sp + 1}"))
+                sp_d = _esc(sp.get("dominant_country_dialect", ""))
+                sp_d_ar = _esc(sp.get("dominant_country_dialect_ar") or sp_d)
+                sp_sub = _esc(sp.get("sub_dialect", ""))
+                sp_reg = _esc(sp.get("dominant_regional_group", ""))
+                strip_cards.append(
+                    f'<div class="v-card" style="border-left: 4px solid {accent}; padding: 0.85rem 1rem;">'
+                    f'<div class="v-card-label" style="color:{accent};">🎙️ {sp_lbl}</div>'
+                    f'<div class="v-card-val-en" style="font-size:1.3rem;">{sp_d} <span style="font-size:0.9rem; color:#94a3b8; font-weight:500;">({sp_sub})</span></div>'
+                    f'<div class="v-card-val-ar" style="font-size:1.25rem;">{sp_d_ar}</div>'
+                    f'<div class="v-card-sub" style="margin-top:0.2rem;">{sp_reg}</div>'
+                    f'</div>'
+                )
+            st.markdown(
+                f'<div class="verdict-grid" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin-top:0.5rem;">'
+                f"{''.join(strip_cards)}"
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
         dist = agg.get("dialect_distribution", [])
         if dist and not is_failed:
             rows_html = []
@@ -447,30 +474,26 @@ def render_live_verdict_banner(
                 c_lvl = _esc(d.get("confidence_level", ""))
                 r_en = _esc(d.get("distinguishing_reasons", ""))
                 rows_html.append(
-                    f"""
-                    <div class="prob-row">
-                        <div class="prob-header">
-                            <div>
-                                <span class="prob-title">{c_en}</span>
-                                <span class="prob-title-ar">({c_ar})</span>
-                                <span style="color:#94a3b8; font-size:0.92rem;">• {s_en}</span>
-                            </div>
-                            <div class="prob-pct">{pct}% <span style="font-size:0.84rem; color:#94a3b8; font-weight:600;">({c_lvl} Confidence)</span></div>
-                        </div>
-                        <div class="prob-track"><div class="prob-fill" style="width:{pct}%;"></div></div>
-                        <div class="prob-reason">{r_en}</div>
-                    </div>
-                    """
+                    f'<div class="prob-row">'
+                    f'<div class="prob-header">'
+                    f'<div>'
+                    f'<span class="prob-title">{c_en}</span>'
+                    f'<span class="prob-title-ar">({c_ar})</span>'
+                    f'<span style="color:#94a3b8; font-size:0.92rem;">• {s_en}</span>'
+                    f'</div>'
+                    f'<div class="prob-pct">{pct}% <span style="font-size:0.84rem; color:#94a3b8; font-weight:600;">({c_lvl} Confidence)</span></div>'
+                    f'</div>'
+                    f'<div class="prob-track"><div class="prob-fill" style="width:{pct}%;"></div></div>'
+                    f'<div class="prob-reason">{r_en}</div>'
+                    f'</div>'
                 )
             st.markdown(
-                f"""
-                <div class="prob-container">
-                    <div style="color:#94a3b8; font-size:0.84rem; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; margin-bottom:0.85rem;">
-                        Candidate Dialect Probability Distribution • احتمالات اللهجات المرشحة
-                    </div>
-                    {''.join(rows_html)}
-                </div>
-                """,
+                f'<div class="prob-container">'
+                f'<div style="color:#94a3b8; font-size:0.84rem; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; margin-bottom:0.85rem;">'
+                f'Candidate Dialect Probability Distribution • احتمالات اللهجات المرشحة'
+                f'</div>'
+                f"{''.join(rows_html)}"
+                f'</div>',
                 unsafe_allow_html=True,
             )
 
@@ -504,13 +527,39 @@ def render_live_timeline_and_speakers(
     with speakers_placeholder.container():
         speakers = agg.get("speakers_summary", [])
         if speakers:
-            st.markdown("#### 🗣️ Detected Speakers & Code-Switching • المتحدثون والتبديل اللغوي")
+            st.markdown("#### 🗣️ Detected Speakers & Individual Dialects • لهجة كل متحدث")
+            spk_cards_html = []
+            for idx_sp, s in enumerate(speakers):
+                accent = "#38bdf8" if idx_sp % 2 == 0 else "#a78bfa"
+                s_lbl = _esc(s["speaker_label"])
+                s_dial = _esc(s["dominant_country_dialect"])
+                s_dial_ar = _esc(s.get("dominant_country_dialect_ar") or s["dominant_country_dialect"])
+                s_reg = _esc(s["dominant_regional_group"])
+                s_sub = _esc(s["sub_dialect"])
+                s_times = _esc(", ".join(s["time_ranges"]))
+                s_msa = int(s.get("msa_code_switching_percent", 0))
+                s_notes = _esc(s.get("code_switching_pattern", ""))
+                spk_cards_html.append(
+                    f'<div class="v-card" style="border-top: 3px solid {accent};">'
+                    f'<div class="v-label" style="color:{accent};">🎙️ {s_lbl} • [{s_times}]</div>'
+                    f'<div class="v-val-en">{s_dial} <span style="font-size:0.95rem; color:#94a3b8; font-weight:600;">({s_sub})</span></div>'
+                    f'<div class="v-val-ar">{s_dial_ar}</div>'
+                    f'<div class="v-sub" style="margin-top:0.45rem;"><strong>Region:</strong> {s_reg} &nbsp;|&nbsp; <strong>MSA Mixing:</strong> {s_msa}%</div>'
+                    f'<div class="v-sub" style="margin-top:0.35rem; color:#cbd5e1;">{s_notes}</div>'
+                    f'</div>'
+                )
+            st.markdown(
+                f'<div class="verdict-grid" style="grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));">'
+                f"{''.join(spk_cards_html)}"
+                f'</div>',
+                unsafe_allow_html=True,
+            )
             spk_rows = [
                 {
                     "Speaker": s["speaker_label"],
                     "Time Segments": ", ".join(s["time_ranges"]),
                     "Regional Group": s["dominant_regional_group"],
-                    "Country Dialect": s["dominant_country_dialect"],
+                    "Country Dialect": f"{s['dominant_country_dialect']} ({s.get('dominant_country_dialect_ar') or s['dominant_country_dialect']})",
                     "Sub-Dialect": s["sub_dialect"],
                     "MSA Mixing %": f"{s['msa_code_switching_percent']}%",
                     "Attribution Reliability": s.get("reliability", "Medium"),
@@ -594,6 +643,26 @@ def render_single_chunk_card(rec: ChunkAnalysisRecord) -> None:
                         f'<div class="en-trans-box"><strong>Translation:</strong> {_esc(a.english_translation)}</div>',
                         unsafe_allow_html=True,
                     )
+            if len(a.speakers_detected) >= 2:
+                seg_spk_items = []
+                for sp in a.speakers_detected:
+                    sp_ar = f" ({_esc(sp.detected_country_dialect_ar)})" if getattr(sp, "detected_country_dialect_ar", "") else ""
+                    seg_spk_items.append(
+                        f'<div class="marker-item">'
+                        f'<strong style="color:#38bdf8;">🎙️ {_esc(sp.speaker_label)}:</strong> '
+                        f'<strong>{_esc(sp.detected_country_dialect)}</strong>'
+                        f'<span class="marker-ar-word">{sp_ar}</span> '
+                        f'<span style="color:#94a3b8;">— {_esc(sp.sub_dialect)} ({_esc(sp.detected_regional_group)})</span><br/>'
+                        f'<span style="color:#cbd5e1; font-size:0.92rem;">{_esc(sp.notes)}</span>'
+                        f'</div>'
+                    )
+                st.markdown(
+                    f'<div style="margin-top:0.65rem;">'
+                    f'<div style="color:#94a3b8; font-size:0.84rem; font-weight:700; text-transform:uppercase; margin-bottom:0.4rem;">🗣️ Speakers in This Segment • المتحدثون في هذا المقطع</div>'
+                    f"{''.join(seg_spk_items)}"
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
 
         if a.phonetic_markers or a.lexical_markers:
             m_col1, m_col2 = st.columns(2)
@@ -666,12 +735,14 @@ with st.sidebar:
     except Exception as ff_err:
         st.error(f"FFmpeg Error: {ff_err}")
 
-    default_idx = SUPPORTED_MODELS.index(MODEL_ID) if MODEL_ID in SUPPORTED_MODELS else 0
+    if "selected_model_box" not in st.session_state:
+        st.session_state.selected_model_box = MODEL_ID if MODEL_ID in SUPPORTED_MODELS else SUPPORTED_MODELS[0]
+
     selected_model = st.selectbox(
         "Configurable Gemini Model (Never Auto-Switched)",
         options=SUPPORTED_MODELS,
-        index=default_idx,
-        help="Default is gemini-3.1-flash-lite. You can also choose gemini-3.5-flash-lite, gemini-3.8-flash, or gemini-3-flash-preview.",
+        key="selected_model_box",
+        help="Default is gemini-3-flash-preview (best for multi-speaker Arabic diarization). Click 'Find Latest Working Model' below to probe and select the newest live model for your API key.",
     )
 
     api_key_input = st.text_input(
@@ -679,6 +750,16 @@ with st.sidebar:
         type="password",
         placeholder="Loaded from .env automatically",
     )
+
+    if st.button("✨ Find Latest Working Model", use_container_width=True):
+        with st.spinner("Probing newest Gemini models..."):
+            probe_res = find_latest_working_model(api_key=api_key_input.strip() or None)
+        if probe_res.get("found") and probe_res.get("model") in SUPPORTED_MODELS:
+            st.session_state.selected_model_box = probe_res["model"]
+            st.success(f"✅ Selected latest working model: `{probe_res['model']}` ({probe_res['latency_ms']} ms)")
+            st.rerun()
+        else:
+            st.error(f"❌ Could not find a responding model: {probe_res.get('error', 'All models busy')}")
 
     if st.button(f"🔍 Preflight Check `{selected_model}` (Zero Quota)", use_container_width=True):
         try:
@@ -710,14 +791,35 @@ with st.sidebar:
     detection_mode_label = st.radio(
         "Analysis Mode",
         options=[
-            "⚡ Quick Detection (Default — 1 Speech Sample + Early Stop)",
+            "⚡ Quick Detection (1 Speech Sample + Early Stop)",
+            "🗣️ Interview / Multi-Speaker (Speaker 1 & Speaker 2)",
             "📊 Full Analysis (Complete Timeline + Parallel)",
         ],
         index=0,
     )
-    selected_mode = "quick" if detection_mode_label.startswith("⚡") else "full"
+    is_interview_mode = detection_mode_label.startswith("🗣️")
+    selected_mode = "full" if detection_mode_label.startswith("📊") else "quick"
 
-    if selected_mode == "quick":
+    if is_interview_mode:
+        st.caption("🎙️ Captures longer multi-zone windows across the conversation so both Speaker 1 and Speaker 2 are identified separately.")
+        quick_sample_sec = st.slider(
+            "Interview Sample Duration (seconds)",
+            min_value=12,
+            max_value=30,
+            value=20,
+            step=2,
+        )
+        max_quick_samples = st.slider(
+            "Conversation Zones to Sample (2+ catches both speakers)",
+            min_value=2,
+            max_value=4,
+            value=2,
+            step=1,
+        )
+        chunk_duration_sec = 40
+        max_concurrency = 1
+        max_chunks_input = 0
+    elif selected_mode == "quick":
         quick_sample_sec = st.slider(
             "Quick Sample Duration (seconds)",
             min_value=6,
@@ -900,6 +1002,7 @@ with tab_analyze:
                 max_concurrency=int(max_concurrency),
                 use_cache=bool(use_cache_flag),
                 cancel_event=st.session_state.cancel_event,
+                multi_speaker_mode=bool(is_interview_mode),
             ):
                 ui_t0 = time.perf_counter()
                 elapsed_s = time.perf_counter() - run_t0

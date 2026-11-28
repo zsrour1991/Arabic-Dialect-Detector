@@ -16,6 +16,7 @@ Key Optimizations:
 """
 
 import io
+import json
 import math
 import os
 import shutil
@@ -64,6 +65,9 @@ class DownloadedAudioInfo:
     raw_audio_path: Path
     audio_ext: str
     retrieval_ms: float = 0.0
+    stream_url: Optional[str] = None
+    http_headers: Optional[Dict[str, str]] = None
+    is_streamed: bool = False
 
 
 @dataclass
@@ -171,10 +175,13 @@ def retrieve_youtube_audio_only(
     end_sec: Optional[int] = None,
     max_Quick_download_sec: Optional[int] = None,
     socket_timeout: int = 15,
+    stream_direct: bool = True,
 ) -> DownloadedAudioInfo:
     """
-    Retrieves a compact audio-only stream from a YouTube video using `yt-dlp` without
-    downloading the video track. Measures and records `retrieval_ms`.
+    Resolves a direct audio-only stream URL from a YouTube video using `yt-dlp` (`download=False`
+    when `stream_direct=True`) without downloading the entire audio/video file to disk.
+    `normalize_audio_to_pcm16_ffmpeg` then streams ONLY the requested timestamp window directly
+    over HTTP Range into memory via FFmpeg pipe.
     """
     t0 = time.perf_counter()
     try:
@@ -196,10 +203,6 @@ def retrieve_youtube_audio_only(
     raw_dir.mkdir(parents=True, exist_ok=True)
     out_tmpl = str(raw_dir / "%(id)s.%(ext)s")
 
-    # Prefer low-to-medium bitrate audio-only streams (48-96 kbps m4a/webm/opus) for fast native download.
-    # Note: We intentionally avoid yt-dlp's `download_ranges` here because YouTube DASH formats either
-    # reject partial range downloads or fall back to slow single-connection FFmpeg HTTP streaming;
-    # instead, `normalize_audio_to_pcm16_ffmpeg` slices `-ss` / `-t` locally at native disk speed.
     ydl_opts: Dict[str, Any] = {
         "format": (
             "bestaudio[abr<=70][ext=m4a]/bestaudio[abr<=70][ext=webm]/"
@@ -219,9 +222,14 @@ def retrieve_youtube_audio_only(
         "concurrent_fragment_downloads": 4,
     }
 
+    stream_url: Optional[str] = None
+    http_headers: Dict[str, str] = {}
+    is_streamed = False
+    expected_path: Optional[Path] = None
+
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(canonical_url, download=True)
+            info = ydl.extract_info(canonical_url, download=not stream_direct)
             if not isinstance(info, dict):
                 raise UnsupportedVideoError("Could not extract metadata for the provided YouTube URL.")
 
@@ -230,7 +238,41 @@ def retrieve_youtube_audio_only(
                     "Live streams are not supported for chunked dialect analysis. Please provide a recorded YouTube video."
                 )
 
-            expected_path = Path(ydl.prepare_filename(info))
+            if stream_direct:
+                stream_url = info.get("url")
+                http_headers = dict(info.get("http_headers") or {})
+                ext_label = str(info.get("ext") or "m4a")
+                if not stream_url:
+                    req_fmts = info.get("requested_formats") or []
+                    for rf in req_fmts:
+                        if isinstance(rf, dict) and rf.get("url") and rf.get("acodec") != "none":
+                            stream_url = rf["url"]
+                            http_headers = dict(rf.get("http_headers") or http_headers)
+                            ext_label = str(rf.get("ext") or ext_label)
+                            break
+
+                if stream_url:
+                    is_streamed = True
+                    expected_path = raw_dir / f"{video_id}.stream.json"
+                    expected_path.write_text(
+                        json.dumps(
+                            {
+                                "video_id": video_id,
+                                "canonical_url": canonical_url,
+                                "stream_url": stream_url,
+                                "http_headers": http_headers,
+                                "ext": ext_label,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                else:
+                    # Fallback if no direct stream URL was exposed
+                    info = ydl.extract_info(canonical_url, download=True)
+                    expected_path = Path(ydl.prepare_filename(info))
+            else:
+                expected_path = Path(ydl.prepare_filename(info))
     except UnsupportedVideoError:
         raise
     except Exception as exc:
@@ -240,21 +282,26 @@ def retrieve_youtube_audio_only(
             for tok in ("private video", "unavailable", "sign in", "drm", "copyright", "not available")
         ):
             raise UnsupportedVideoError(f"YouTube video is unavailable or restricted: {msg}") from exc
-        raise AudioDownloadError(f"Failed to retrieve audio with yt-dlp: {msg}") from exc
+        raise AudioDownloadError(f"Failed to retrieve audio stream with yt-dlp: {msg}") from exc
 
-    if not expected_path.exists():
+    if expected_path is None or not expected_path.exists():
         candidates = list(raw_dir.glob("*"))
         if not candidates:
-            raise AudioDownloadError("yt-dlp completed but no audio file was created on disk.")
+            raise AudioDownloadError("yt-dlp completed but no audio stream descriptor or file was created.")
         expected_path = candidates[0]
 
     if expected_path.stat().st_size == 0:
-        raise AudioDownloadError("Downloaded audio file is empty (0 bytes).")
+        raise AudioDownloadError("Audio stream descriptor or file is empty (0 bytes).")
 
     retrieval_ms = (time.perf_counter() - t0) * 1000.0
     duration = float(info.get("duration") or 0.0)
     title = str(info.get("title") or f"YouTube Video ({video_id})")
     uploader = str(info.get("uploader") or info.get("channel") or "Unknown Channel")
+    audio_ext = (
+        f".{info.get('ext') or 'm4a'} (stream)"
+        if is_streamed
+        else expected_path.suffix.lower()
+    )
 
     return DownloadedAudioInfo(
         video_id=video_id,
@@ -263,42 +310,56 @@ def retrieve_youtube_audio_only(
         uploader=uploader,
         duration_seconds=duration,
         raw_audio_path=expected_path,
-        audio_ext=expected_path.suffix.lower(),
+        audio_ext=audio_ext,
         retrieval_ms=round(retrieval_ms, 1),
+        stream_url=stream_url,
+        http_headers=http_headers,
+        is_streamed=is_streamed,
     )
 
 
-def normalize_audio_to_pcm16_ffmpeg(
-    raw_audio_path: Path,
-    workspace_dir: Path,
-    start_sec: Optional[int] = None,
-    end_sec: Optional[int] = None,
-    max_duration_sec: Optional[int] = None,
-) -> Tuple[np.ndarray, float]:
+def _run_ffmpeg_to_pcm16_memory(
+    ffmpeg_exe: str,
+    input_target: str,
+    is_http_stream: bool,
+    http_headers: Optional[Dict[str, str]],
+    start_sec: Optional[int],
+    end_sec: Optional[int],
+    max_duration_sec: Optional[int],
+) -> Tuple[int, bytes, str]:
     """
-    Runs a single fast FFmpeg pass to normalize any input audio into 16kHz mono 16-bit PCM
-    samples in memory (avoiding writing dozens of temporary chunk files to disk).
-    Returns `(pcm_int16_array, ffmpeg_normalization_ms)`.
+    Invokes FFmpeg to decode either a direct HTTP audio stream URL (using HTTP byte-range seeking)
+    or a local file directly into 16kHz mono 16-bit PCM bytes (`pipe:1`) in RAM without writing
+    intermediate WAV files to disk.
     """
-    t0 = time.perf_counter()
-    if not raw_audio_path.exists():
-        raise FFmpegProcessingError(f"Input audio file not found: {raw_audio_path}")
-
-    ffmpeg_exe = resolve_ffmpeg_binary()
-    norm_wav_path = workspace_dir / "normalized_16k_mono.wav"
-
     cmd: List[str] = [
         ffmpeg_exe,
         "-hide_banner",
         "-loglevel",
         "error",
-        "-y",
+        "-nostdin",
     ]
+
+    if is_http_stream:
+        cmd.extend(
+            [
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "5",
+            ]
+        )
+        if http_headers:
+            ua = http_headers.get("User-Agent") or http_headers.get("user-agent")
+            if ua:
+                cmd.extend(["-user_agent", str(ua)])
 
     if start_sec is not None and start_sec > 0:
         cmd.extend(["-ss", str(start_sec)])
 
-    cmd.extend(["-i", str(raw_audio_path)])
+    cmd.extend(["-i", input_target])
 
     if end_sec is not None and end_sec > 0:
         if start_sec is not None and end_sec > start_sec:
@@ -315,9 +376,11 @@ def normalize_audio_to_pcm16_ffmpeg(
             "1",
             "-ar",
             str(SAMPLE_RATE),
-            "-c:a",
+            "-f",
+            "s16le",
+            "-acodec",
             "pcm_s16le",
-            str(norm_wav_path),
+            "pipe:1",
         ]
     )
 
@@ -325,32 +388,100 @@ def normalize_audio_to_pcm16_ffmpeg(
         proc = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            text=False,
             check=False,
             timeout=180,
         )
     except subprocess.TimeoutExpired as exc:
-        raise FFmpegProcessingError("FFmpeg timed out while normalizing audio.") from exc
+        raise FFmpegProcessingError("FFmpeg timed out while streaming/normalizing audio.") from exc
     except Exception as exc:
         raise FFmpegProcessingError(f"Failed to invoke FFmpeg: {exc}") from exc
 
-    if proc.returncode != 0 or not norm_wav_path.exists():
-        stderr_msg = (proc.stderr or "").strip()
-        raise FFmpegProcessingError(
-            f"FFmpeg normalization failed (exit code {proc.returncode}): {stderr_msg}"
+    stderr_str = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+    return proc.returncode, proc.stdout or b"", stderr_str
+
+
+def normalize_audio_to_pcm16_ffmpeg(
+    raw_audio_path: Path,
+    workspace_dir: Path,
+    start_sec: Optional[int] = None,
+    end_sec: Optional[int] = None,
+    max_duration_sec: Optional[int] = None,
+) -> Tuple[np.ndarray, float]:
+    """
+    Streams and normalizes audio in a single FFmpeg pass directly into 16kHz mono 16-bit PCM
+    samples in memory (`pipe:1`):
+    - When `raw_audio_path` is a `.stream.json` descriptor created by `retrieve_youtube_audio_only`,
+      FFmpeg streams ONLY the requested timestamp window directly from YouTube's HTTP stream URL
+      into RAM (zero full-video download, zero intermediate WAV file on disk).
+    - When `raw_audio_path` is a local audio file, FFmpeg decodes it directly into RAM.
+    Returns `(pcm_int16_array, ffmpeg_normalization_ms)`.
+    """
+    t0 = time.perf_counter()
+    if not raw_audio_path.exists():
+        raise FFmpegProcessingError(f"Input audio file not found: {raw_audio_path}")
+
+    ffmpeg_exe = resolve_ffmpeg_binary()
+    is_stream_desc = raw_audio_path.name.endswith(".stream.json")
+
+    if is_stream_desc:
+        try:
+            meta = json.loads(raw_audio_path.read_text(encoding="utf-8"))
+            stream_url = str(meta.get("stream_url") or "")
+            http_headers = dict(meta.get("http_headers") or {})
+            canonical_url = str(meta.get("canonical_url") or "")
+        except Exception as exc:
+            raise FFmpegProcessingError(f"Invalid audio stream descriptor: {exc}") from exc
+
+        rc, raw_pcm, stderr_msg = _run_ffmpeg_to_pcm16_memory(
+            ffmpeg_exe=ffmpeg_exe,
+            input_target=stream_url,
+            is_http_stream=True,
+            http_headers=http_headers,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            max_duration_sec=max_duration_sec,
         )
 
-    with wave.open(str(norm_wav_path), "rb") as wf:
-        n_frames = wf.getnframes()
-        raw_pcm = wf.readframes(n_frames)
+        # Fallback to local download only if direct HTTP streaming was rejected
+        if (rc != 0 or len(raw_pcm) == 0) and canonical_url:
+            dl_info = retrieve_youtube_audio_only(
+                url=canonical_url,
+                workspace_dir=workspace_dir,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                stream_direct=False,
+            )
+            rc, raw_pcm, stderr_msg = _run_ffmpeg_to_pcm16_memory(
+                ffmpeg_exe=ffmpeg_exe,
+                input_target=str(dl_info.raw_audio_path),
+                is_http_stream=False,
+                http_headers=None,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                max_duration_sec=max_duration_sec,
+            )
+    else:
+        rc, raw_pcm, stderr_msg = _run_ffmpeg_to_pcm16_memory(
+            ffmpeg_exe=ffmpeg_exe,
+            input_target=str(raw_audio_path),
+            is_http_stream=False,
+            http_headers=None,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            max_duration_sec=max_duration_sec,
+        )
 
-    # Remove the intermediate normalized file immediately after loading into memory
-    try:
-        norm_wav_path.unlink(missing_ok=True)
-    except Exception:
-        pass
+    if rc != 0 and len(raw_pcm) == 0:
+        raise FFmpegProcessingError(
+            f"FFmpeg streaming/normalization failed (exit code {rc}): {stderr_msg}"
+        )
 
-    samples = np.frombuffer(raw_pcm, dtype=np.int16)
+    # Ensure even byte count for int16 view
+    if len(raw_pcm) % 2 != 0:
+        raw_pcm = raw_pcm[:-1]
+
+    samples = np.frombuffer(raw_pcm, dtype=np.int16).copy()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return samples, round(elapsed_ms, 1)
 

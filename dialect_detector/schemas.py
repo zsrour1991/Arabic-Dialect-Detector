@@ -3,7 +3,7 @@ Pydantic schemas for chunk-level and full-video Arabic dialect detection
 powered by Gemini 3.8 Flash (`gemini-3.8-flash`).
 """
 
-from typing import List, Optional
+from typing import Any, List, Optional
 from pydantic import BaseModel, Field
 
 
@@ -77,16 +77,20 @@ class LexicalMarker(BaseModel):
 
 class ChunkSpeakerInfo(BaseModel):
     speaker_label: str = Field(
-        description="Consistent speaker identifier based on voice acoustics (e.g., 'Speaker 1 (Male Host)', 'Speaker 2 (Female Guest)')."
+        description="Consistent gender-neutral speaker identifier based on voice acoustics and turn order (e.g., 'Speaker 1 (Host)', 'Speaker 2 (Guest)', or 'Speaker 1', 'Speaker 2'). Do NOT guess Male/Female gender."
     )
     detected_regional_group: str = Field(
         description="Tier 1 regional group spoken by this speaker in this chunk (e.g., 'Gulf (Khaliji)', 'Levantine (Shami)', 'MSA')."
     )
     detected_country_dialect: str = Field(
-        description="Tier 2 country-level dialect for this speaker (e.g., 'Saudi', 'Bahraini', 'Lebanese', 'MSA')."
+        description="Tier 2 country-level dialect for this speaker (e.g., 'Saudi', 'Bahraini', 'Lebanese', 'Syrian', 'Iraqi', 'MSA')."
+    )
+    detected_country_dialect_ar: str = Field(
+        default="",
+        description="Tier 2 country-level dialect in Arabic for this speaker (e.g., 'سوري', 'عراقي', 'لبناني', 'سعودي', 'بحريني', 'فصحى').",
     )
     sub_dialect: str = Field(
-        description="Specific sub-dialect for this speaker (e.g., 'Najdi', 'Hijazi', 'Sharqawi', 'Bahrani', 'Beiruti')."
+        description="Specific sub-dialect for this speaker (e.g., 'Najdi', 'Hijazi', 'Sharqawi', 'Bahrani', 'Beiruti', 'Damascene', 'Baghdadi')."
     )
     msa_mixing_percent: int = Field(
         ge=0,
@@ -97,7 +101,7 @@ class ChunkSpeakerInfo(BaseModel):
         description="Reliability of speaker diarization & dialect attribution in this chunk: 'High', 'Medium', or 'Low'."
     )
     notes: str = Field(
-        description="Brief note on this speaker's voice, turn-taking, or code-switching in this chunk."
+        description="Brief note on this speaker's voice, turn-taking, quote, or code-switching in this chunk."
     )
 
 
@@ -181,20 +185,27 @@ class FastChunkDialectSchema(BaseModel):
     runner_up_dialect_ar: str = Field(default="", description="Second most likely dialect name in Arabic.")
     runner_up_sub_dialect: str = Field(default="General", description="Sub-dialect for runner-up.")
     runner_up_prob: int = Field(default=0, ge=0, le=100, description="Probability 0-100 for runner-up.")
-    speaker_label: str = Field(default="Speaker 1", description="e.g. 'Speaker 1 (Host)'.")
+    speaker_label: str = Field(default="Speaker 1", description="Primary speaker label e.g. 'Speaker 1 (Host)'.")
+    speakers: List[Any] = Field(
+        default_factory=list,
+        description=(
+            "All distinct speakers heard in this segment (1 or more, e.g. Speaker 1 and Speaker 2 in an interview). "
+            "Format each item as: 'Speaker Label | Regional Group | Country Dialect | Country Dialect Arabic | Sub-Dialect | Confidence% | MSA Mixing% | Verbatim Arabic Quote | Brief linguistic note'."
+        ),
+    )
     msa_mixing_percent: int = Field(default=0, ge=0, le=100, description="MSA mixing percentage 0-100.")
     phonetic_cues: List[str] = Field(
         default_factory=list,
-        description="1 to 2 items formatted as 'MM:SS | feature | Arabic word | realization | diagnostic reason'.",
+        description="1 to 3 items formatted as 'MM:SS | feature | Arabic word | realization | diagnostic reason'.",
     )
     lexical_cues: List[str] = Field(
         default_factory=list,
-        description="1 to 2 items formatted as 'MM:SS | Arabic word | transliteration | English meaning | diagnostic reason'.",
+        description="1 to 3 items formatted as 'MM:SS | Arabic word | transliteration | English meaning | diagnostic reason'.",
     )
     arabic_quote: str = Field(default="", description="Short verbatim Arabic quote (1 sentence, max 15 words).")
     english_translation: str = Field(default="", description="Short English translation of the quote.")
-    reasoning_en: str = Field(default="", description="1 concise sentence explaining the dialect verdict.")
-    reasoning_ar: str = Field(default="", description="جملة واحدة مختصرة تشرح سبب تحديد اللهجة.")
+    reasoning_en: str = Field(default="", description="1 concise sentence explaining the dialect verdict (mentioning Speaker 1 & Speaker 2 if multi-speaker).")
+    reasoning_ar: str = Field(default="", description="جملة واحدة مختصرة تشرح سبب تحديد اللهجة (مع ذكر لهجة المتحدث الأول والثاني إن وجد أكثر من متحدث).")
 
     def to_chunk_analysis(self, default_ts: str = "00:00") -> ChunkDialectAnalysis:
         primary_prob = max(0, min(100, self.confidence))
@@ -228,7 +239,9 @@ class FastChunkDialectSchema(BaseModel):
                 )
 
         phon_list: List[PhoneticMarker] = []
-        for item in self.phonetic_cues[:3]:
+        for item in self.phonetic_cues[:4]:
+            if not isinstance(item, str):
+                continue
             parts = [p.strip() for p in item.split("|")]
             phon_list.append(
                 PhoneticMarker(
@@ -241,7 +254,9 @@ class FastChunkDialectSchema(BaseModel):
             )
 
         lex_list: List[LexicalMarker] = []
-        for item in self.lexical_cues[:3]:
+        for item in self.lexical_cues[:4]:
+            if not isinstance(item, str):
+                continue
             parts = [p.strip() for p in item.split("|")]
             lex_list.append(
                 LexicalMarker(
@@ -256,17 +271,98 @@ class FastChunkDialectSchema(BaseModel):
 
         speakers: List[ChunkSpeakerInfo] = []
         if self.is_arabic:
-            speakers.append(
-                ChunkSpeakerInfo(
-                    speaker_label=self.speaker_label or "Speaker 1",
-                    detected_regional_group=self.regional_group,
-                    detected_country_dialect=self.dialect,
-                    sub_dialect=self.sub_dialect,
-                    msa_mixing_percent=max(0, min(100, self.msa_mixing_percent)),
-                    speaker_reliability="High" if self.confidence >= 70 else "Medium",
-                    notes=self.reasoning_en,
+            for sp_idx, sp_item in enumerate(self.speakers[:6]):
+                if isinstance(sp_item, dict):
+                    sp_label = str(sp_item.get("speaker_label") or sp_item.get("label") or f"Speaker {sp_idx + 1}")
+                    sp_reg = str(sp_item.get("regional_group") or self.regional_group)
+                    sp_dial = str(sp_item.get("dialect") or sp_item.get("country_dialect") or self.dialect)
+                    sp_dial_ar = str(sp_item.get("dialect_ar") or sp_item.get("country_dialect_ar") or "")
+                    sp_sub = str(sp_item.get("sub_dialect") or "General")
+                    try:
+                        sp_conf = int(str(sp_item.get("confidence", self.confidence)).replace("%", "").strip())
+                    except Exception:
+                        sp_conf = self.confidence
+                    try:
+                        sp_msa = int(str(sp_item.get("msa_mixing_percent", self.msa_mixing_percent)).replace("%", "").strip())
+                    except Exception:
+                        sp_msa = self.msa_mixing_percent
+                    sp_quote = str(sp_item.get("arabic_quote") or sp_item.get("quote") or "").strip()
+                    sp_note = str(sp_item.get("notes") or sp_item.get("note") or "").strip()
+                    full_note = f"«{sp_quote}» — {sp_note}" if sp_quote and sp_note else (f"«{sp_quote}»" if sp_quote else sp_note or f"Spoken in {sp_dial} ({sp_sub}).")
+                    speakers.append(
+                        ChunkSpeakerInfo(
+                            speaker_label=sp_label,
+                            detected_regional_group=sp_reg,
+                            detected_country_dialect=sp_dial,
+                            detected_country_dialect_ar=sp_dial_ar,
+                            sub_dialect=sp_sub,
+                            msa_mixing_percent=max(0, min(100, sp_msa)),
+                            speaker_reliability="High" if sp_conf >= 70 else "Medium",
+                            notes=full_note,
+                        )
+                    )
+                elif isinstance(sp_item, str) and sp_item.strip():
+                    parts = [p.strip() for p in sp_item.split("|")]
+                    sp_label = parts[0] if len(parts) > 0 and parts[0] else f"Speaker {sp_idx + 1}"
+                    sp_reg = parts[1] if len(parts) > 1 and parts[1] else self.regional_group
+                    sp_dial = parts[2] if len(parts) > 2 and parts[2] else self.dialect
+                    sp_dial_ar = parts[3] if len(parts) > 3 else ""
+                    sp_sub = parts[4] if len(parts) > 4 and parts[4] else "General"
+                    try:
+                        sp_conf = int(parts[5].replace("%", "").strip()) if len(parts) > 5 and parts[5] else self.confidence
+                    except Exception:
+                        sp_conf = self.confidence
+                    try:
+                        sp_msa = int(parts[6].replace("%", "").strip()) if len(parts) > 6 and parts[6] else self.msa_mixing_percent
+                    except Exception:
+                        sp_msa = self.msa_mixing_percent
+                    sp_quote = parts[7] if len(parts) > 7 else ""
+                    sp_note = parts[8] if len(parts) > 8 else ""
+                    full_note = f"«{sp_quote}» — {sp_note}" if sp_quote and sp_note else (f"«{sp_quote}»" if sp_quote else sp_note or f"Spoken in {sp_dial} ({sp_sub}).")
+                    speakers.append(
+                        ChunkSpeakerInfo(
+                            speaker_label=sp_label,
+                            detected_regional_group=sp_reg,
+                            detected_country_dialect=sp_dial,
+                            detected_country_dialect_ar=sp_dial_ar,
+                            sub_dialect=sp_sub,
+                            msa_mixing_percent=max(0, min(100, sp_msa)),
+                            speaker_reliability="High" if sp_conf >= 70 else "Medium",
+                            notes=full_note,
+                        )
+                    )
+
+            if not speakers:
+                speakers.append(
+                    ChunkSpeakerInfo(
+                        speaker_label=self.speaker_label or "Speaker 1",
+                        detected_regional_group=self.regional_group,
+                        detected_country_dialect=self.dialect,
+                        detected_country_dialect_ar=self.dialect_ar,
+                        sub_dialect=self.sub_dialect,
+                        msa_mixing_percent=max(0, min(100, self.msa_mixing_percent)),
+                        speaker_reliability="High" if self.confidence >= 70 else "Medium",
+                        notes=self.reasoning_en,
+                    )
                 )
-            )
+
+            # Ensure every distinct speaker's dialect is also represented in top_candidates
+            existing_dialects = {c.country_dialect.strip().lower() for c in cands}
+            for sp in speakers:
+                if sp.detected_country_dialect.strip().lower() not in existing_dialects:
+                    cands.append(
+                        CandidateDialect(
+                            regional_group=sp.detected_regional_group,
+                            regional_group_ar=sp.detected_regional_group,
+                            country_dialect=sp.detected_country_dialect,
+                            country_dialect_ar=sp.detected_country_dialect_ar or sp.detected_country_dialect,
+                            sub_dialect=sp.sub_dialect,
+                            probability_percent=max(20, min(50, 100 // max(2, len(speakers)))),
+                            confidence_level=sp.speaker_reliability,
+                            distinguishing_reasons=f"{sp.speaker_label}: {sp.notes}",
+                        )
+                    )
+                    existing_dialects.add(sp.detected_country_dialect.strip().lower())
 
         return ChunkDialectAnalysis(
             is_arabic_speech_present=self.is_arabic,
@@ -305,6 +401,7 @@ class SpeakerSegment(BaseModel):
     time_ranges: List[str] = Field(description="List of MM:SS-MM:SS intervals where this speaker is heard.")
     dominant_regional_group: str = Field(description="Tier 1 regional group for this speaker.")
     dominant_country_dialect: str = Field(description="Tier 2 country-level dialect for this speaker.")
+    dominant_country_dialect_ar: str = Field(default="", description="Tier 2 country-level dialect in Arabic for this speaker.")
     sub_dialect: str = Field(description="Sub-dialect for this speaker.")
     msa_code_switching_percent: int = Field(ge=0, le=100, description="Estimated percentage of MSA mixed in.")
     code_switching_pattern: str = Field(description="Description of how this speaker shifts between dialect and MSA.")

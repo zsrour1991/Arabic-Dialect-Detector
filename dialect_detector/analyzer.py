@@ -87,19 +87,91 @@ if not logger.handlers:
     logger.setLevel(logging.INFO)
 
 # Default model ID (never silently substituted)
-MODEL_ID = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite"
+MODEL_ID = os.environ.get("GEMINI_MODEL", "gemini-3-flash-preview").strip() or "gemini-3-flash-preview"
 
-# Supported explicit user-selectable models (never substituted automatically)
+# Supported explicit user-selectable models (ordered newest-first / recommended, never substituted automatically)
 SUPPORTED_MODELS = [
-    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
-    "gemini-3-flash-preview",
+    "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-4-neon",
+    "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-4-argon",
 ]
+
+# Ordered newest-first priority list when the user explicitly clicks "Find Latest Working Model"
+LATEST_MODEL_PROBE_ORDER = [
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-4-argon",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
+
+
+def find_latest_working_model(
+    api_key: Optional[str] = None,
+    timeout_sec: float = 5.0,
+) -> Dict[str, Any]:
+    """
+    Probes supported Gemini models from newest to oldest and returns the latest
+    model that responds with HTTP 200 on the user's API key.
+    Only called when explicitly requested by the user.
+    """
+    resolved_key = (
+        api_key
+        or os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("GOOGLE_API_KEY")
+        or ""
+    ).strip()
+    if not resolved_key or resolved_key == "your_gemini_api_key_here":
+        return {"found": False, "model": None, "error": "Missing GEMINI_API_KEY.", "results": []}
+
+    results: List[Dict[str, Any]] = []
+    with httpx.Client(timeout=httpx.Timeout(timeout_sec, connect=3.0)) as client:
+        for m in LATEST_MODEL_PROBE_ORDER:
+            t0 = time.perf_counter()
+            try:
+                resp = client.post(
+                    INTERACTIONS_ENDPOINT,
+                    headers={"x-goog-api-key": resolved_key, "Content-Type": "application/json"},
+                    json={
+                        "model": m,
+                        "input": [{"type": "text", "text": "OK"}],
+                        "generation_config": {"thinking_level": "low"},
+                        "store": False,
+                    },
+                )
+                ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                results.append({"model": m, "status": resp.status_code, "latency_ms": ms})
+                if resp.status_code == 200:
+                    return {
+                        "found": True,
+                        "model": m,
+                        "latency_ms": ms,
+                        "results": results,
+                    }
+            except Exception as exc:
+                ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                results.append({"model": m, "status": type(exc).__name__, "latency_ms": ms})
+
+    return {
+        "found": False,
+        "model": None,
+        "error": "No Gemini model returned HTTP 200 within timeout.",
+        "results": results,
+    }
 
 INTERACTIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/interactions"
 MODELS_BASE_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -832,30 +904,6 @@ def compute_incremental_aggregate(
             1, min(100, distribution[0]["probability_percent"] + diff)
         )
 
-    distinct_chunk_dialects = {
-        r.analysis.dominant_country_dialect.strip() for r in speech_records if r.analysis
-    }
-    is_mixed = len(distinct_chunk_dialects) >= 2 and (
-        len(distribution) >= 2 and distribution[1]["probability_percent"] >= 28
-    )
-    mixed_summary = ""
-    if is_mixed:
-        parts = [
-            f"{d['country_dialect']} ({d['sub_dialect']}): {d['probability_percent']}%"
-            for d in distribution[:3]
-            if d["probability_percent"] >= 15
-        ]
-        mixed_summary = "Mixed / Multi-Dialect Video: " + " | ".join(parts)
-
-    if overall_conf < 45 or (total_valid_speech_sec < 1.0 and overall_conf < 70):
-        verdict_status = "Insufficient Evidence"
-    elif top_dialect_key.lower() in ("unknown", "undetermined"):
-        verdict_status = "Unknown"
-    elif is_mixed:
-        verdict_status = "Mixed Dialects"
-    else:
-        verdict_status = "Detected"
-
     speaker_buckets: Dict[str, Dict[str, Any]] = {}
     for rec in speech_records:
         a = rec.analysis
@@ -868,12 +916,14 @@ def compute_incremental_aggregate(
                     "time_ranges": [],
                     "regional_group": spk.detected_regional_group,
                     "country_dialect": spk.detected_country_dialect,
+                    "country_dialect_ar": getattr(spk, "detected_country_dialect_ar", "") or spk.detected_country_dialect,
                     "sub_dialect": spk.sub_dialect,
                     "msa_percents": [],
                     "reliabilities": [],
                     "notes": [],
                 }
-            speaker_buckets[lbl]["time_ranges"].append(rec.label)
+            if rec.label not in speaker_buckets[lbl]["time_ranges"]:
+                speaker_buckets[lbl]["time_ranges"].append(rec.label)
             speaker_buckets[lbl]["msa_percents"].append(spk.msa_mixing_percent)
             speaker_buckets[lbl]["reliabilities"].append(spk.speaker_reliability)
             if spk.notes and len(speaker_buckets[lbl]["notes"]) < 3:
@@ -890,12 +940,51 @@ def compute_incremental_aggregate(
                 "time_ranges": b["time_ranges"],
                 "dominant_regional_group": b["regional_group"],
                 "dominant_country_dialect": b["country_dialect"],
+                "dominant_country_dialect_ar": b["country_dialect_ar"],
                 "sub_dialect": b["sub_dialect"],
                 "msa_code_switching_percent": avg_msa,
                 "reliability": top_rel,
                 "code_switching_pattern": " | ".join(b["notes"]) or f"Average MSA mixing: {avg_msa}%",
             }
         )
+
+    distinct_chunk_dialects = {
+        r.analysis.dominant_country_dialect.strip() for r in speech_records if r.analysis
+    }
+    distinct_speaker_dialects = {
+        s["dominant_country_dialect"].strip()
+        for s in speakers_summary
+        if s.get("dominant_country_dialect")
+        and s["dominant_country_dialect"].strip().lower() not in ("none", "unknown", "no arabic speech")
+    }
+    is_mixed = (
+        (len(distinct_chunk_dialects) >= 2 and len(distribution) >= 2 and distribution[1]["probability_percent"] >= 28)
+        or (len(distinct_speaker_dialects) >= 2)
+    )
+    mixed_summary = ""
+    if is_mixed:
+        if len(speakers_summary) >= 2 and len(distinct_speaker_dialects) >= 2:
+            spk_parts = [
+                f"{s['speaker_label']}: {s['dominant_country_dialect']} ({s['sub_dialect']})"
+                for s in speakers_summary[:4]
+            ]
+            mixed_summary = "Multi-Speaker Dialects: " + " | ".join(spk_parts)
+        else:
+            parts = [
+                f"{d['country_dialect']} ({d['sub_dialect']}): {d['probability_percent']}%"
+                for d in distribution[:3]
+                if d["probability_percent"] >= 15
+            ]
+            mixed_summary = "Mixed / Multi-Dialect Video: " + " | ".join(parts)
+
+    if overall_conf < 45 or (total_valid_speech_sec < 1.0 and overall_conf < 70):
+        verdict_status = "Insufficient Evidence"
+    elif top_dialect_key.lower() in ("unknown", "undetermined"):
+        verdict_status = "Unknown"
+    elif is_mixed:
+        verdict_status = "Mixed Dialects"
+    else:
+        verdict_status = "Detected"
 
     is_ambig = any(r.analysis.is_dialect_ambiguous for r in speech_records if r.analysis) or (
         len(distribution) >= 2 and distribution[0]["probability_percent"] < 55
@@ -1020,16 +1109,36 @@ def build_final_report_from_chunks(
         exec_ar = "لم يتم رصد أي كلام عربي واضح في المقاطع الصوتية التي تم تحليلها (المحتوى عبارة عن لغة غير عربية أو موسيقى أو صمت)."
     else:
         mixed_note = f" [{agg['mixed_dialects_summary']}]" if agg.get("is_mixed_dialects") else ""
+        spk_list = agg.get("speakers_summary", [])
+        spk_note_en = ""
+        spk_note_ar = ""
+        if len(spk_list) >= 2:
+            spk_note_en = (
+                " Speakers detected: "
+                + "; ".join(
+                    f"{s['speaker_label']} = {s['dominant_country_dialect']} ({s['sub_dialect']})"
+                    for s in spk_list[:4]
+                )
+                + "."
+            )
+            spk_note_ar = (
+                " المتحدثون المرصودون: "
+                + " | ".join(
+                    f"{s['speaker_label']}: {s.get('dominant_country_dialect_ar') or s['dominant_country_dialect']}"
+                    for s in spk_list[:4]
+                )
+                + "."
+            )
         exec_en = (
             f"Across {len(speech_records)} spoken-Arabic segment(s) ({agg.get('valid_arabic_speech_sec', 0)}s of active speech), "
             f"the primary dialect is {agg['dominant_country_dialect']} — {agg['dominant_sub_dialect']} "
-            f"({agg['dominant_regional_group']}) with {agg['overall_confidence_percent']}% confidence.{mixed_note} "
+            f"({agg['dominant_regional_group']}) with {agg['overall_confidence_percent']}% confidence.{mixed_note}{spk_note_en} "
             + " ".join(en_reasons[:4])
         )
         exec_ar = (
             f"بناءً على تحليل {len(speech_records)} مقاطع صوتية ({agg.get('valid_arabic_speech_sec', 0)} ثانية من الكلام الفعلي)، "
             f"اللهجة الغالبة هي {agg['dominant_country_dialect_ar']} "
-            f"({agg['dominant_sub_dialect_ar']} - {agg['dominant_regional_group_ar']}) بنسبة ثقة {agg['overall_confidence_percent']}%. "
+            f"({agg['dominant_sub_dialect_ar']} - {agg['dominant_regional_group_ar']}) بنسبة ثقة {agg['overall_confidence_percent']}%.{spk_note_ar} "
             + " ".join(ar_reasons[:4])
         )
 
@@ -1519,6 +1628,7 @@ class ArabicDialectAnalyzer:
         cancel_event: Optional[threading.Event] = None,
         use_fast_schema: bool = True,
         use_segment_cache: bool = True,
+        multi_speaker_mode: bool = False,
     ) -> ChunkAnalysisRecord:
         if cancel_event and cancel_event.is_set():
             return ChunkAnalysisRecord(
@@ -1625,33 +1735,47 @@ class ArabicDialectAnalyzer:
         prompt = (
             f"Analyze this spoken Arabic audio segment #{chunk.chunk_index + 1} of {total_chunks} "
             f"[{chunk.start_timestamp}–{chunk.end_timestamp}] ({chunk.duration_sec:.1f}s total, {chunk.speech_duration_sec:.1f}s active speech).\n"
+            "MULTI-SPEAKER DIARIZATION RULES:\n"
+            "1. Listen carefully for ALL distinct voices/speakers in this audio. NEVER merge two speakers with different dialects.\n"
+            "2. Use strictly GENDER-NEUTRAL speaker labels (`Speaker 1`, `Speaker 2`, or `Speaker 1 (Host)`, `Speaker 2 (Guest)`). NEVER guess or write 'Male' or 'Female'.\n"
+            "3. Classify EACH speaker's dialect INDEPENDENTLY from their own voice's phonology and vocabulary. Do NOT assume Speaker 2 is in the same regional group as Speaker 1 (for example, do NOT misclassify a soft-spoken Gulf/Emirati/Saudi/Kuwaiti host using 'أقول [g]', 'مو', 'هلا', 'كيف حالك', 'وايد' as Syrian/Levantine just because the guest is Lebanese!).\n"
+            "4. Write raw UTF-8 Arabic characters directly (never \\uXXXX escapes).\n"
             "Return ONLY a valid raw JSON object (no markdown fences, no extra text) with these exact keys:\n"
             "{\n"
             '  "is_arabic": true,\n'
             '  "audio_note": "Clear speech",\n'
-            '  "regional_group": "Gulf (Khaliji) | Levantine (Shami) | Modern Standard Arabic (MSA) | Egyptian (Masri) | Maghrebi | Mesopotamian (Iraqi) | No Arabic Speech",\n'
-            '  "regional_group_ar": "خليجي | شامي | اللغة العربية الفصحى | مصري | مغاربي | عراقي | لا يوجد كلام عربي",\n'
-            '  "dialect": "Lebanese | Saudi | Bahraini | Modern Standard Arabic (MSA) | Syrian | Jordanian | Palestinian | Kuwaiti | Emirati | Qatari | Egyptian | Iraqi | Moroccan | No Arabic Speech",\n'
-            '  "dialect_ar": "لبناني | سعودي | بحريني | فصحى | ...",\n'
-            '  "sub_dialect": "Specific sub-dialect e.g. Beiruti, Najdi, Hijazi, Sharqawi, Bahrani, Bahraini Sunni Khaliji, Media Broadcast MSA",\n'
-            '  "sub_dialect_ar": "بيروتي | نجدي | حجازي | شرقاوي | بحراني | بحريني خليجي | فصحى إعلامية",\n'
+            '  "regional_group": "<Gulf (Khaliji) | Levantine (Shami) | Modern Standard Arabic (MSA) | Egyptian (Masri) | Maghrebi | Mesopotamian (Iraqi) | No Arabic Speech>",\n'
+            '  "regional_group_ar": "<خليجي | شامي | اللغة العربية الفصحى | مصري | مغاربي | عراقي | لا يوجد كلام عربي>",\n'
+            '  "dialect": "<Country Dialect in English>",\n'
+            '  "dialect_ar": "<اللهجة بالعربية>",\n'
+            '  "sub_dialect": "<Specific sub-dialect in English>",\n'
+            '  "sub_dialect_ar": "<اللهجة الفرعية بالعربية>",\n'
             '  "confidence": 90,\n'
-            '  "runner_up_dialect": "Second candidate or None",\n'
-            '  "runner_up_dialect_ar": "المرشح الثاني",\n'
-            '  "runner_up_sub_dialect": "General",\n'
+            '  "runner_up_dialect": "<Second candidate or second speaker dialect or None>",\n'
+            '  "runner_up_dialect_ar": "<المرشح الثاني أو لهجة المتحدث الثاني>",\n'
+            '  "runner_up_sub_dialect": "<Sub-dialect or General>",\n'
             '  "runner_up_prob": 10,\n'
             '  "speaker_label": "Speaker 1",\n'
+            '  "speakers": ["<Speaker 1 (Host)> | <Regional Group> | <Country Dialect> | <اللهجة بالعربية> | <Sub-Dialect> | <Confidence 0-100> | <MSA%> | <Short verbatim Arabic quote by this speaker> | <Key phonological/lexical cues heard in THIS voice>"],\n'
             '  "msa_mixing_percent": 15,\n'
             '  "phonetic_cues": ["MM:SS | phonetic feature | Arabic word | realization | diagnostic reason"],\n'
             '  "lexical_cues": ["MM:SS | Arabic word | transliteration | English meaning | diagnostic reason"],\n'
-            '  "arabic_quote": "Short verbatim Arabic quote heard in the audio",\n'
-            '  "english_translation": "English translation of the quote",\n'
-            '  "reasoning_en": "1 concise sentence explaining the dialect verdict",\n'
-            '  "reasoning_ar": "جملة واحدة مختصرة تشرح سبب تحديد اللهجة"\n'
+            '  "arabic_quote": "<Short verbatim Arabic quote heard in the audio>",\n'
+            '  "english_translation": "<English translation of the quote>",\n'
+            '  "reasoning_en": "<1 concise sentence explaining the dialect verdict, naming each speaker dialect if multi-speaker>",\n'
+            '  "reasoning_ar": "<جملة واحدة مختصرة تشرح سبب تحديد اللهجة مع ذكر لهجة كل متحدث إن وجد أكثر من متحدث>"\n'
             "}"
         )
         if prior_speaker_hint:
             prompt += f"\nPrior speaker context: {prior_speaker_hint}"
+        if multi_speaker_mode:
+            prompt += (
+                "\nINTERVIEW DIARIZATION ALERT: This audio is likely a 2-speaker interview or dialogue! "
+                "Pay extreme attention to voice timbre/pitch shifts — even if the Host asks a short 2–4 second question "
+                "and the Guest answers in a different dialect. "
+                "List EVERY distinct speaker separately in `speakers` using gender-neutral labels (`Speaker 1 (Host)`, `Speaker 2 (Guest)`), "
+                "and classify each speaker strictly by their own pronunciation (e.g., [g] vs [ʔ] for ق, 'مو' vs 'مش', 'هلا' vs 'هلق')."
+            )
 
         # Note: Omitting the heavy 21-field `response_format.schema` FSM grammar prevents
         # Google's multimodal constrained-decoding worker pool from rejecting audio requests
@@ -1667,7 +1791,7 @@ class ArabicDialectAnalyzer:
                 },
                 {"type": "text", "text": prompt},
             ],
-            "generation_config": {"thinking_level": "low"},
+            "generation_config": {"thinking_level": "medium" if multi_speaker_mode else "low"},
             "store": False,
         }
 
@@ -1842,6 +1966,7 @@ class ArabicDialectAnalyzer:
         use_cache: bool = True,
         run_preflight: bool = True,
         cancel_event: Optional[threading.Event] = None,
+        multi_speaker_mode: bool = False,
     ) -> Iterator[IncrementalPipelineEvent]:
         pipeline_t0 = time.perf_counter()
         mode = (detection_mode or "quick").strip().lower()
@@ -1942,7 +2067,7 @@ class ArabicDialectAnalyzer:
             temp_dir = workspace.__enter__()
             yield IncrementalPipelineEvent(
                 stage="retrieving_audio",
-                message="Stage 1/3: Retrieving compact audio-only stream via yt-dlp...",
+                message="Stage 1/3: Resolving direct YouTube audio stream URL via yt-dlp (no full-file download)...",
                 progress_ratio=0.05,
                 retrieval_progress=0.25,
                 preprocess_progress=0.0,
@@ -1950,7 +2075,11 @@ class ArabicDialectAnalyzer:
                 telemetry=telemetry,
             )
 
-            quick_cap = 120 if (mode == "quick" and end_sec is None) else None
+            quick_cap = (
+                180
+                if (mode == "quick" and multi_speaker_mode and end_sec is None)
+                else (90 if (mode == "quick" and end_sec is None) else None)
+            )
             audio_info: DownloadedAudioInfo = retrieve_youtube_audio_only(
                 url=url,
                 workspace_dir=temp_dir,
@@ -1968,13 +2097,14 @@ class ArabicDialectAnalyzer:
                 "duration_seconds": audio_info.duration_seconds,
                 "audio_ext": audio_info.audio_ext,
                 "retrieval_ms": audio_info.retrieval_ms,
+                "is_streamed": getattr(audio_info, "is_streamed", True),
             }
 
             if cancel_event and cancel_event.is_set():
                 workspace.cleanup()
                 yield IncrementalPipelineEvent(
                     stage="cancelled",
-                    message="Analysis cancelled by user after audio retrieval.",
+                    message="Analysis cancelled by user after audio stream resolution.",
                     video_info=video_meta,
                     telemetry=telemetry,
                     temp_files_cleaned=workspace.cleaned_up,
@@ -1983,7 +2113,7 @@ class ArabicDialectAnalyzer:
 
             yield IncrementalPipelineEvent(
                 stage="preprocessing",
-                message="Stage 2/3: Normalizing audio with FFmpeg & running Voice Activity Detection (VAD)...",
+                message="Stage 2/3: Streaming target audio slice directly into memory via FFmpeg & running VAD...",
                 progress_ratio=0.18,
                 retrieval_progress=1.0,
                 preprocess_progress=0.4,
@@ -2120,6 +2250,7 @@ class ArabicDialectAnalyzer:
                         prior_speaker_hint=prior_speaker_hint,
                         cancel_event=cancel_event,
                         use_segment_cache=use_cache,
+                        multi_speaker_mode=multi_speaker_mode,
                     )
                     completed_records.append(rec)
                     telemetry.chunks_analyzed += 1
@@ -2242,7 +2373,15 @@ class ArabicDialectAnalyzer:
                         )
 
                     if idx + 1 < total_chunks:
-                        should_stop, stop_reason = check_early_stop_criteria(completed_records)
+                        # In Interview / Multi-Speaker mode, keep sampling if fewer than 2 speakers have been heard yet
+                        allow_early_stop = (not multi_speaker_mode) or (
+                            len(live_agg.get("speakers_summary", [])) >= 2
+                        )
+                        should_stop, stop_reason = (
+                            check_early_stop_criteria(completed_records)
+                            if allow_early_stop
+                            else (False, "")
+                        )
                         if should_stop:
                             telemetry.early_stopped = True
                             telemetry.early_stop_reason = stop_reason

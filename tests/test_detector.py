@@ -449,8 +449,8 @@ def test_non_arabic_and_background_music_and_vad_silence(monkeypatch):
 
 
 def test_model_verification_and_no_silent_substitution():
-    """Verifies that `gemini-3.1-flash-lite` is the default and unsupported models are rejected."""
-    assert MODEL_ID == "gemini-3.1-flash-lite"
+    """Verifies that `gemini-3-flash-preview` is the default and unsupported models are rejected."""
+    assert MODEL_ID == "gemini-3-flash-preview"
     with pytest.raises(ValueError, match="Model substitution is forbidden"):
         ArabicDialectAnalyzer(api_key="test-key", model="gemini-2.5-flash")
 
@@ -462,7 +462,7 @@ def test_model_verification_and_no_silent_substitution():
     analyzer.client = mock_client
     info = analyzer.verify_gemini_model()
     assert info["valid"] is True
-    assert info["model"] == "gemini-3.1-flash-lite"
+    assert info["model"] == "gemini-3-flash-preview"
     assert info["latency_ms"] >= 0.0
 
 
@@ -597,4 +597,102 @@ def test_quota_exceeded_fast_fail_and_status_separation(monkeypatch):
     assert final_ev.telemetry.gemini_requests_sent == 1
     assert final_ev.telemetry.gemini_requests_failed == 1
     assert final_ev.telemetry.model_id == "gemini-3.8-flash"
+
+
+def test_two_speakers_different_dialects_same_segment(monkeypatch):
+    """
+    Verifies multi-speaker diarization & per-speaker dialect detection within a single
+    interview segment (e.g., Speaker 1 speaking Syrian and Speaker 2 speaking Iraqi).
+    """
+    clear_analysis_cache()
+
+    def fake_retrieve(url, workspace_dir, **kwargs):
+        raw_path = workspace_dir / "interview_syrian_iraqi.wav"
+        _create_synthetic_speech_wav(raw_path, duration_sec=15)
+        return DownloadedAudioInfo(
+            video_id="55555555555",
+            canonical_url="https://www.youtube.com/watch?v=55555555555",
+            title="Syrian & Iraqi Interview",
+            uploader="Interview Channel",
+            duration_seconds=15.0,
+            raw_audio_path=raw_path,
+            audio_ext=".wav",
+            retrieval_ms=35.0,
+        )
+
+    monkeypatch.setattr("dialect_detector.analyzer.retrieve_youtube_audio_only", fake_retrieve)
+
+    fast_interview_json = json.dumps(
+        {
+            "is_arabic": True,
+            "audio_note": "Clear two-speaker interview",
+            "regional_group": "Levantine (Shami)",
+            "regional_group_ar": "شامي",
+            "dialect": "Syrian",
+            "dialect_ar": "سوري",
+            "sub_dialect": "Damascene",
+            "sub_dialect_ar": "دمشقي",
+            "confidence": 92,
+            "runner_up_dialect": "Iraqi",
+            "runner_up_dialect_ar": "عراقي",
+            "runner_up_sub_dialect": "Baghdadi",
+            "runner_up_prob": 45,
+            "speaker_label": "Speaker 1 (Host)",
+            "speakers": [
+                "Speaker 1 (Host) | Levantine (Shami) | Syrian | سوري | Damascene | 93 | 10 | شو أخبارك اليوم؟ | Uses Levantine شو and Damascene glottal qaf",
+                "Speaker 2 (Guest) | Mesopotamian (Iraqi) | Iraqi | عراقي | Baghdadi | 95 | 5 | شلونك عيني شكو ماكو؟ | Uses Iraqi شلونك and شكو ماكو",
+            ],
+            "msa_mixing_percent": 8,
+            "phonetic_cues": [
+                "00:02 | Glottal stop for ق | قدام | [ʔ] | Classic Damascene Syrian realization",
+                "00:08 | Velar [g] for ق | گلت | [g] | Characteristic Baghdadi Iraqi realization",
+            ],
+            "lexical_cues": [
+                "00:03 | شو | shū | what | Syrian Levantine marker",
+                "00:09 | شكو ماكو | shaku maku | what's up | Iconic Iraqi marker",
+            ],
+            "arabic_quote": "شو أخبارك اليوم؟ — شلونك عيني شكو ماكو؟",
+            "english_translation": "How are you today? — How are you my friend, what's new?",
+            "reasoning_en": "Speaker 1 speaks Damascene Syrian while Speaker 2 responds in Baghdadi Iraqi.",
+            "reasoning_ar": "المتحدث الأول يتحدث باللهجة السورية الدمشقية بينما المتحدث الثاني يجيب باللهجة العراقية البغدادية.",
+        },
+        ensure_ascii=False,
+    )
+
+    mock_client = MagicMock()
+    mock_client.interactions.create.return_value = SimpleNamespace(
+        id="v1_interview", status="completed", output_text=fast_interview_json
+    )
+
+    analyzer = ArabicDialectAnalyzer(api_key="test-key")
+    analyzer.client = mock_client
+
+    events = list(
+        analyzer.analyze_youtube_chunks_stream(
+            url="https://www.youtube.com/watch?v=55555555555",
+            detection_mode="quick",
+            use_cache=False,
+        )
+    )
+
+    final_ev = events[-1]
+    assert final_ev.stage == "completed"
+    agg = final_ev.aggregate_summary
+    assert agg is not None
+    assert agg["verdict_status"] == "Mixed Dialects"
+    assert agg["is_mixed_dialects"] is True
+    assert len(agg["speakers_summary"]) == 2
+    assert agg["speakers_summary"][0]["speaker_label"] == "Speaker 1 (Host)"
+    assert agg["speakers_summary"][0]["dominant_country_dialect"] == "Syrian"
+    assert agg["speakers_summary"][0]["dominant_country_dialect_ar"] == "سوري"
+    assert agg["speakers_summary"][1]["speaker_label"] == "Speaker 2 (Guest)"
+    assert agg["speakers_summary"][1]["dominant_country_dialect"] == "Iraqi"
+    assert agg["speakers_summary"][1]["dominant_country_dialect_ar"] == "عراقي"
+
+    rep = final_ev.final_report
+    assert rep is not None
+    assert len(rep.speakers_and_code_switching) == 2
+    assert "Syrian" in rep.executive_summary_en and "Iraqi" in rep.executive_summary_en
+    assert "سوري" in rep.executive_summary_ar and "عراقي" in rep.executive_summary_ar
+
 

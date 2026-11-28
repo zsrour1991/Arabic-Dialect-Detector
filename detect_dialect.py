@@ -130,6 +130,29 @@ def render_bilingual_report(result: AnalysisResult) -> None:
                 )
         console.print(tl_table)
 
+    if r.speakers_and_code_switching:
+        spk_table = Table(title="Detected Speakers & Individual Dialects (Speaker 1 / Speaker 2)", show_lines=True)
+        spk_table.add_column("Speaker", style="bold cyan")
+        spk_table.add_column("Time Ranges", style="yellow")
+        spk_table.add_column("Regional Group", style="cyan")
+        spk_table.add_column("Country Dialect", style="bold white")
+        spk_table.add_column("Sub-Dialect", style="magenta")
+        spk_table.add_column("MSA %", justify="right")
+        spk_table.add_column("Quotes & Linguistic Notes")
+
+        for spk in r.speakers_and_code_switching:
+            ar_tag = f" ({spk.dominant_country_dialect_ar})" if getattr(spk, "dominant_country_dialect_ar", "") else ""
+            spk_table.add_row(
+                spk.speaker_label,
+                ", ".join(spk.time_ranges),
+                spk.dominant_regional_group,
+                f"{spk.dominant_country_dialect}{ar_tag}",
+                spk.sub_dialect,
+                f"{spk.msa_code_switching_percent}%",
+                spk.code_switching_pattern,
+            )
+        console.print(spk_table)
+
     cand_table = Table(title="Top Candidate Dialects & Calibrated Probabilities", show_lines=True)
     cand_table.add_column("Rank", justify="center", style="bold")
     cand_table.add_column("Regional Group", style="cyan")

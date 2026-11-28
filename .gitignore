@@ -14,9 +14,10 @@ __pycache__/
 venv/
 env/
 
-# Temporary audio workspaces
+# Temporary audio workspaces & demo recordings
 arabic_dialect_audio_*/
 *.wav
 *.m4a
 *.webm
 *.opus
+*.mp4
